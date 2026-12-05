@@ -31,7 +31,16 @@ EOS_TOKEN_ID = 50256
 
 
 class InvariantError(AssertionError):
-    """Raised with the event trace when an invariant fails."""
+    """Raised with the event trace when an invariant fails.
+
+    `kind` names the invariant; `stuck` describes requests left after a failed
+    drain, so a known upstream defect can be matched by its exact signature.
+    """
+
+    def __init__(self, msg: str, kind: str = "", stuck: dict | None = None):
+        super().__init__(msg)
+        self.kind = kind
+        self.stuck = stuck or {}
 
 
 @dataclass
@@ -86,6 +95,8 @@ class LifecycleFuzz:
         self.load_started: set[str] = set()
         # Request IDs restart at 1 in every run, so a seed reproduces alone.
         self.next_id = 0
+        self.sync_failed: set[str] = set()
+        self.hit_invalid: set[str] = set()
         self.local_hit: dict[str, int] = {}
         self.granted: dict[str, int] = {}
         # Finish outputs seen after the request was aborted from outside.
@@ -195,6 +206,7 @@ class LifecycleFuzz:
                     bad = self.rng.choice(ids)
                     invalid.add(bad)
                     failed_sync.append(f"{rid}:{bad}")
+                    self.sync_failed.add(rid)
         sampled = []
         for rid in scheduled:
             req = self.sched.requests[rid]
@@ -210,6 +222,13 @@ class LifecycleFuzz:
                 invalid_block_ids=invalid,
                 failed_recving=set(failed_recving or ()),
             )
+        # vLLM applies an invalid block to every running request that holds it,
+        # so record which requests a reported failure can reach.
+        if invalid:
+            for req in list(self.sched.running) + list(self.sched.kv_holding_waiting):
+                (ids,) = self.sched.kv_cache_manager.get_block_ids(req.request_id)
+                if invalid & set(ids):
+                    self.hit_invalid.add(req.request_id)
         mro = ModelRunnerOutput(
             req_ids=scheduled,
             sampled_token_ids=sampled,
@@ -292,27 +311,34 @@ class LifecycleFuzz:
             if b.is_null:
                 continue
             if b.ref_cnt < 0:
-                self._fail(f"block {b.block_id} ref_cnt {b.ref_cnt} < 0")
+                self._fail(f"block {b.block_id} ref_cnt {b.ref_cnt} < 0", kind="ref_cnt")
             if b.ref_cnt != holders[b.block_id]:
                 self._fail(
                     f"block {b.block_id} ref_cnt {b.ref_cnt} but held by "
-                    f"{holders[b.block_id]} request(s)"
+                    f"{holders[b.block_id]} request(s)",
+                    kind="ref_cnt",
                 )
         free_ids = {b.block_id for b in pool.free_block_queue.get_all_free_blocks()}
         for bid in holders:
             if bid in free_ids:
-                self._fail(f"block {bid} is held and also in the free queue")
+                self._fail(f"block {bid} is held and also in the free queue", kind="free_queue")
         for rid, n in self.finished_outputs.items():
             if n > 1:
-                self._fail(f"request {rid} finished {n} times")
+                self._fail(f"request {rid} finished {n} times", kind="double_finish")
         for rid, n in self.finished_after_abort.items():
             # A request aborted from outside must not report a finish later.
-            self._fail(f"request {rid} reported {n} finish(es) after abort")
+            self._fail(
+                f"request {rid} reported {n} finish(es) after abort",
+                kind="finish_after_abort",
+            )
 
-    def _fail(self, msg: str) -> None:
+    def _fail(self, msg: str, kind: str = "", stuck: dict | None = None) -> None:
         tail = "\n  ".join(self.trace[-25:])
         raise InvariantError(
-            f"seed={self.seed} policy={self.cfg.policy}: {msg}\n  {tail}"
+            f"seed={self.seed} policy={self.cfg.policy} "
+            f"async={self.cfg.async_scheduling}: {msg}\n  {tail}",
+            kind=kind,
+            stuck=stuck,
         )
 
     # Driver.
@@ -342,9 +368,19 @@ class LifecycleFuzz:
                 break
             self.check()
         if self.sched.requests or self.pending:
+            stuck = {
+                rid: {
+                    "status": req.status.name,
+                    "num_output_placeholders": req.num_output_placeholders,
+                    "sync_load_failed": rid in self.sync_failed,
+                    "held_invalid_block": rid in self.hit_invalid,
+                }
+                for rid, req in self.sched.requests.items()
+            }
             self._fail(
-                f"did not drain: requests={sorted(self.sched.requests)} "
-                f"pending={sorted(self.pending)}"
+                f"did not drain: stuck={stuck} pending={sorted(self.pending)}",
+                kind="did_not_drain",
+                stuck=stuck,
             )
         # Finished IDs reach the worker in the next SchedulerOutput, so one
         # empty step is part of a normal shutdown, not a leak.

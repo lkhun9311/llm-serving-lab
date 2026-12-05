@@ -100,7 +100,7 @@ VLLM_ROOT=/path/to/vllm python -m pytest -q labs/pd-lifecycle/harness/test_lifec
 
 CI does not install vLLM, so these tests are skipped there with the reason printed.
 
-The async-scheduler `recompute` case is a strict expected failure tied to vllm#65131: it passes while the pinned vLLM has the defect, and fails once the pin includes a fix, which is the signal to move the pin.
+Stalls matching vllm#65131 are recognised by their exact signature: async scheduler, `recompute` policy, the request did not drain, is RUNNING, holds an output placeholder, and held a block reported invalid. Any other failure in any configuration fails the test. A separate test fails once the pinned vLLM no longer reproduces vllm#65131, which is the signal to move the pin.
 
 Limits of the current event model: no preemption pressure tuning, no chunked prefill, no multiple KV cache groups, no `finished_sending` (producer side), and load reports never arrive out of order with schedule steps.
 

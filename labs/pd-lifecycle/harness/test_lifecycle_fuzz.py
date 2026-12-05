@@ -24,30 +24,58 @@ from lifecycle_fuzz import Config, InvariantError, LifecycleFuzz  # noqa: E402
 from mutations import MUTATIONS  # noqa: E402
 
 SEEDS = range(int(os.environ.get("FUZZ_SEEDS", "30")))
-
-# At the pinned commit a sync load failure under the async scheduler leaves an
-# output placeholder behind, and the request never drains.
-# Same root cause as vllm#65131; vllm#65159 fixes it.
-# strict=True turns this into a failure once the pinned vLLM includes a fix.
-KNOWN_65131 = pytest.mark.xfail(
-    reason="vllm#65131: sync load failure under async scheduling (fix: vllm#65159)",
-    raises=InvariantError,
-    strict=True,
-)
+CONFIGS = [
+    ("recompute", False),
+    ("fail", False),
+    ("recompute", True),
+    ("fail", True),
+]
 
 
-@pytest.mark.parametrize(
-    ("policy", "async_scheduling"),
-    [
-        ("recompute", False),
-        ("fail", False),
-        pytest.param("recompute", True, marks=KNOWN_65131),
-        ("fail", True),
-    ],
-)
-def test_unmutated_vllm_holds_invariants(policy, async_scheduling):
+def is_known_65131(err: InvariantError, cfg: Config) -> bool:
+    """vllm#65131: a sync load failure under the async scheduler with the
+    recompute policy leaves an output placeholder behind, so a request that held
+    a block reported invalid stays RUNNING and never drains. Fixed by vllm#65159.
+
+    Matches only that signature; any other failure is not excused.
+    """
+    if not (cfg.async_scheduling and cfg.policy == "recompute"):
+        return False
+    if err.kind != "did_not_drain" or not err.stuck:
+        return False
+    return all(
+        s["status"] == "RUNNING"
+        and s["num_output_placeholders"] > 0
+        and s["held_invalid_block"]
+        for s in err.stuck.values()
+    )
+
+
+def run_seeds(cfg_kwargs: dict) -> tuple[int, list[str]]:
+    """Run every seed; return the count of known failures and the unknown ones."""
+    known, unknown = 0, []
     for seed in SEEDS:
-        LifecycleFuzz(seed, Config(policy=policy, async_scheduling=async_scheduling)).run()
+        cfg = Config(**cfg_kwargs)
+        try:
+            LifecycleFuzz(seed, cfg).run()
+        except InvariantError as e:
+            if is_known_65131(e, cfg):
+                known += 1
+            else:
+                unknown.append(str(e).split("\n", 1)[0])
+    return known, unknown
+
+
+@pytest.mark.parametrize(("policy", "async_scheduling"), CONFIGS)
+def test_no_unknown_invariant_violation(policy, async_scheduling):
+    _, unknown = run_seeds({"policy": policy, "async_scheduling": async_scheduling})
+    assert not unknown, "\n".join(unknown)
+
+
+def test_vllm_65131_still_reproduces():
+    """Fails once the pinned vLLM includes a fix: the signal to move the pin."""
+    known, _ = run_seeds({"policy": "recompute", "async_scheduling": True})
+    assert known > 0, "vllm#65131 no longer reproduces; update the pinned commit"
 
 
 @pytest.mark.parametrize("name", sorted(MUTATIONS))
