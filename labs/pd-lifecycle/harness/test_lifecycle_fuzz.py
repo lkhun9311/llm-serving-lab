@@ -87,8 +87,8 @@ def is_known_65131(err, cfg, fuzz, rounds: int = 5) -> bool:
         stalled = stalled_65131(err.stuck)
         if not stalled:
             return False
-        if len(stalled) == len(err.stuck):
-            return True
+        # Release even when every stuck request matches.
+        # That way the final leak and emptiness checks still run after the known stall is removed.
         err = fuzz.release_and_drain(stalled)
         if err is None:
             return True
