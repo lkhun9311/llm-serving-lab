@@ -10,7 +10,7 @@ Tracking issue: #3.
 | Gap | vLLM's unit tests in this area cover the normal lifecycle and individual failure scenarios. About 35 open issues report cases found one at a time, several by contributors with their own harnesses. |
 | Purpose | Find out whether combinations of abort, load failure, late reports and block reuse leave the scheduler in a state that no open issue describes. |
 | Method | A fault-injecting connector on vLLM's scheduler test utilities, a generator of short step sequences over those events, invariants checked after every step, and one mutation per invariant to prove it can fail. CPU only, vLLM pinned to `d4d5313`. |
-| Results | Harness built (#3). At vLLM `d4d5313`, 300 seeds per failure policy (`recompute`, `fail`), 60 events each, found no invariant violation. Each of three injected defects is caught: a leak of aborted requests' blocks (30/30 seeds), a skipped reference decrement (30/30), and a dropped abort of a running request (24/30). No upstream defect found yet. |
+| Results | At vLLM `d4d5313`, 200 seeds of 60 events per configuration. Sync scheduler: no violation under either failure policy. Async scheduler (the GPU default): `fail` policy clean; `recompute` policy leaves a request that never drains in 65/200 seeds, because a sync load failure leaves an output placeholder behind. That is the root cause of the open issue vllm#65131, which reports it as an assertion; with the open fix vllm#65159 applied, 200/200 drain. No new upstream defect yet. Three injected defects are each caught (24 to 30 of 30 seeds). |
 | Significance | A confirmed case becomes an upstream issue with a reproduction and a fix; a null result bounds which combinations are already safe at this commit. |
 
 Keywords: P/D disaggregation, KV transfer, fault injection, vLLM scheduler
@@ -86,6 +86,8 @@ Worker contract the simulation follows, so a violation is the scheduler's and no
 - a sync load fails in the forward pass of the step that first schedules it, whichever event caused that step;
 - request IDs restart at 1 in every run, so a failing seed reproduces when run alone.
 
+The scheduler is created with `async_scheduling` set explicitly (default on, as on GPU), because vLLM's CPU platform turns it off and another environment may not.
+
 Invariants after every event: each block's `ref_cnt` equals the number of requests holding it; no held block is in the free queue; no request finishes twice; no request reports a finish after an abort.
 At the end every load is reported, the scheduler is stepped until empty, and both the harness's own leftover list and vLLM's `assert_scheduler_empty` must pass.
 
@@ -97,6 +99,8 @@ VLLM_ROOT=/path/to/vllm python -m pytest -q labs/pd-lifecycle/harness/test_lifec
 ```
 
 CI does not install vLLM, so these tests are skipped there with the reason printed.
+
+The async-scheduler `recompute` case is a strict expected failure tied to vllm#65131: it passes while the pinned vLLM has the defect, and fails once the pin includes a fix, which is the signal to move the pin.
 
 Limits of the current event model: no preemption pressure tuning, no chunked prefill, no multiple KV cache groups, no `finished_sending` (producer side), and load reports never arrive out of order with schedule steps.
 

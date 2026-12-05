@@ -37,6 +37,9 @@ class InvariantError(AssertionError):
 @dataclass
 class Config:
     policy: str = "recompute"
+    # GPU deployments default to the async scheduler; the CPU platform does not.
+    # Set it explicitly so the result does not depend on which platform vLLM detects.
+    async_scheduling: bool = True
     num_blocks: int = 64
     steps: int = 60
     max_prompt_blocks: int = 6
@@ -71,6 +74,7 @@ class LifecycleFuzz:
             max_num_seqs=16,
             block_size=BLOCK_SIZE,
         )
+        vllm_config.scheduler_config.async_scheduling = self.cfg.async_scheduling
         self.sched = create_scheduler(vllm_config, num_blocks=self.cfg.num_blocks)
         self.trace: list[str] = []
         # req_id -> external tokens the connector claims on the first lookup.
