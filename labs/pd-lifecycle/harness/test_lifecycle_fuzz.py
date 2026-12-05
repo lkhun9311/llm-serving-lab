@@ -35,7 +35,7 @@ CONFIGS = [
 def is_known_65131(err: InvariantError, cfg: Config) -> bool:
     """vllm#65131: a sync load failure under the async scheduler with the
     recompute policy leaves an output placeholder behind, so a request that held
-    a block reported invalid stays RUNNING and never drains. Fixed by vllm#65159.
+    a block whose sync load failed stays RUNNING and never drains. Fixed by vllm#65159.
 
     Matches only that signature; any other failure is not excused.
     """
@@ -46,7 +46,7 @@ def is_known_65131(err: InvariantError, cfg: Config) -> bool:
     return all(
         s["status"] == "RUNNING"
         and s["num_output_placeholders"] > 0
-        and s["held_invalid_block"]
+        and s["held_sync_invalid_block"]
         for s in err.stuck.values()
     )
 

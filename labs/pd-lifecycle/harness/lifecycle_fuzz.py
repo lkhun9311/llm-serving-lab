@@ -97,6 +97,7 @@ class LifecycleFuzz:
         self.next_id = 0
         self.sync_failed: set[str] = set()
         self.hit_invalid: set[str] = set()
+        self.hit_sync_invalid: set[str] = set()
         self.local_hit: dict[str, int] = {}
         self.granted: dict[str, int] = {}
         # Finish outputs seen after the request was aborted from outside.
@@ -192,6 +193,7 @@ class LifecycleFuzz:
         self._start_new_loads()
         scheduled = list(out.num_scheduled_tokens)
         invalid = set(invalid_block_ids or ())
+        sync_bad: set[int] = set()
         failed_sync: list[str] = []
         for rid in scheduled:
             req = self.sched.requests.get(rid)
@@ -205,6 +207,7 @@ class LifecycleFuzz:
                 if ids:
                     bad = self.rng.choice(ids)
                     invalid.add(bad)
+                    sync_bad.add(bad)
                     failed_sync.append(f"{rid}:{bad}")
                     self.sync_failed.add(rid)
         sampled = []
@@ -229,6 +232,8 @@ class LifecycleFuzz:
                 (ids,) = self.sched.kv_cache_manager.get_block_ids(req.request_id)
                 if invalid & set(ids):
                     self.hit_invalid.add(req.request_id)
+                if sync_bad & set(ids):
+                    self.hit_sync_invalid.add(req.request_id)
         mro = ModelRunnerOutput(
             req_ids=scheduled,
             sampled_token_ids=sampled,
@@ -374,6 +379,7 @@ class LifecycleFuzz:
                     "num_output_placeholders": req.num_output_placeholders,
                     "sync_load_failed": rid in self.sync_failed,
                     "held_invalid_block": rid in self.hit_invalid,
+                    "held_sync_invalid_block": rid in self.hit_sync_invalid,
                 }
                 for rid, req in self.sched.requests.items()
             }
