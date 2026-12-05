@@ -1,0 +1,6 @@
+# Same rules locally and in CI, regardless of any user-level ruff config.
+target-version = "py312"
+line-length = 100
+
+[lint]
+select = ["E", "F", "W", "B", "UP", "RUF"]

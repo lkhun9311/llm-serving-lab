@@ -10,7 +10,7 @@ Tracking issue: #3.
 | Gap | vLLM's unit tests in this area cover the normal lifecycle and individual failure scenarios. About 35 open issues report cases found one at a time, several by contributors with their own harnesses. |
 | Purpose | Find out whether combinations of abort, load failure, late reports and block reuse leave the scheduler in a state that no open issue describes. |
 | Method | A fault-injecting connector on vLLM's scheduler test utilities, a generator of short step sequences over those events, invariants checked after every step, and one mutation per invariant to prove it can fail. CPU only, vLLM pinned to `d4d5313`. |
-| Results | None yet. |
+| Results | Harness built (#3). At vLLM `d4d5313`, 300 seeds per failure policy (`recompute`, `fail`), 60 events each, found no invariant violation. Each of three injected defects is caught: a leak of aborted requests' blocks (30/30 seeds), a skipped reference decrement (30/30), and a dropped abort of a running request (24/30). No upstream defect found yet. |
 | Significance | A confirmed case becomes an upstream issue with a reproduction and a fix; a null result bounds which combinations are already safe at this commit. |
 
 Keywords: P/D disaggregation, KV transfer, fault injection, vLLM scheduler
@@ -74,7 +74,36 @@ A mismatch is called a duplicate only after it is confirmed to be the same case 
 This area is crowded: about 35 open issues match the search terms, and several authors run their own harnesses.
 The harness has to reach combinations none of the rows above describe, or it finds nothing new.
 
+## Harness
+
+`harness/lifecycle_fuzz.py` runs the real vLLM scheduler with a simulated connector and model runner.
+Each event is one of: add a request (random length, shared prefix, external tokens, async or sync load), a scheduler step, a load report from the worker (success, one failed block, or a request-level failure), or an abort.
+
+Worker contract the simulation follows, so a violation is the scheduler's and not the harness's:
+
+- one load per request, reported exactly once, including after an abort;
+- a failed block is reported only from the range the connector actually granted, not from the local prefix hit;
+- a sync load fails in the forward pass of the step that first schedules it.
+
+Invariants after every event: each block's `ref_cnt` equals the number of requests holding it; no held block is in the free queue; no request finishes twice; no request reports a finish after an abort.
+At the end every load is reported, the scheduler is stepped until empty, and both the harness's own leftover list and vLLM's `assert_scheduler_empty` must pass.
+
+`harness/mutations.py` patches vLLM in memory with three defects; `harness/test_lifecycle_fuzz.py` requires each to be caught.
+
+```bash
+VLLM_ROOT=/path/to/vllm python labs/pd-lifecycle/harness/run.py --seeds 0:300 --policy fail
+VLLM_ROOT=/path/to/vllm python -m pytest -q labs/pd-lifecycle/harness/test_lifecycle_fuzz.py
+```
+
+CI does not install vLLM, so these tests are skipped there with the reason printed.
+
+Limits of the current event model: no preemption pressure tuning, no chunked prefill, no multiple KV cache groups, no `finished_sending` (producer side), and load reports never arrive out of order with schedule steps.
+
 ## Next
+
+1. Widen the event model to the limits above, starting with preemption and late failure reports for requests already rescheduled.
+
+## Earlier plan
 
 1. A fault-injecting connector on `tests/v1/kv_connector/unit/utils.py` (`create_scheduler`, `create_request`, `create_model_runner_output`) that can, per step, report `invalid_block_ids`, `failed_recving` or `finished_recving` for any in-flight request, or drop and delay those reports.
 2. A generator of short step sequences mixing those reports with `finish_requests` (abort), new arrivals that share prefixes, and preemption.
