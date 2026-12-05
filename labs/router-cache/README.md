@@ -1,8 +1,21 @@
 # router-cache
 
-Question: for a request routed by llm-d-router's precise prefix-cache producer to vLLM, how far is the router's predicted cached-token count from the count vLLM reports for that same request, and which divergences have a fixable cause?
-
 Tracking issue: #4.
+
+## Abstract
+
+| Part | Text |
+|---|---|
+| Background | A cache-aware router sends a request to the engine it predicts holds the longest cached prefix; a wrong prediction costs a full prefill on the chosen engine. |
+| Gap | llm-d-router exports predicted and delivered cached tokens as separate aggregate histograms, so a gap between them does not show which requests diverged or why. Prediction defects in this producer are reported and fixed quickly, one at a time. |
+| Purpose | Measure, per request, the difference between the router's predicted cached tokens and the count vLLM reports, and find the divergences with a fixable cause. |
+| Method | A replayer that joins the router's prediction and vLLM's `cached_tokens` by request ID, run under one perturbation at a time (block size mismatch, `cache_salt`, eviction, dropped KV events, engine restart), with a mutated join to prove the comparison can fail. CPU or simulator first, llm-d-router pinned to `8aee2f8`. |
+| Results | None yet. |
+| Significance | A confirmed divergence becomes an upstream issue with a reproduction and a fix; the per-request join itself may be worth proposing upstream as a span attribute. |
+
+Keywords: prefix-cache routing, llm-d, KV events, vLLM
+
+Question: for a request routed by llm-d-router's precise prefix-cache producer to vLLM, how far is the router's predicted cached-token count from the count vLLM reports for that same request, and which divergences have a fixable cause?
 
 ## Pinned upstream
 

@@ -3,7 +3,8 @@
 Experiments on LLM serving engines (vLLM, SGLang, llm-d) that look for correctness and performance defects in
 prefill/decode disaggregation, KV-cache transfer and cache-aware routing.
 
-Each lab states its question, the oracle it checks against, the commands that reproduce it and the result.
+Each lab README opens with an abstract in six parts: background, gap, purpose, method, results and significance.
+A part with no evidence yet says so. The rest of the README holds the oracle, the commands that reproduce it and the raw result.
 Defects found here are filed upstream with a minimal reproduction.
 
 | Lab | Question | Status |
