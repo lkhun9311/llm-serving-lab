@@ -1,0 +1,21 @@
+# CodeRabbit reviews pull requests once its GitHub App is installed on this repository.
+language: en-US
+reviews:
+  profile: chill
+  request_changes_workflow: false
+  high_level_summary: true
+  poem: false
+  review_status: true
+  collapse_walkthrough: true
+  auto_review:
+    enabled: true
+    drafts: false
+    base_branches:
+      - dev
+  path_instructions:
+    - path: "labs/**"
+      instructions: "This code produces numbers and defect reports that readers trust. Flag any path that reports a result the evidence does not support instead of failing."
+    - path: "harness/**"
+      instructions: "Fault injection and oracles must fail loudly. Flag any check that can pass without running."
+chat:
+  auto_reply: true
