@@ -34,7 +34,7 @@ The scenario column comes from the test names and bodies; it is an inventory, no
 | `tests/v1/kv_connector/unit/test_error_propagation.py` | Error propagation for sync and async loads |
 | `tests/v1/kv_connector/unit/test_cache_pollution_prevention.py` | Invalid blocks evicted so they are not reused |
 
-Each test injects one fault at a time; whether that leaves combinations untested is the hypothesis this lab checks.
+The files cover the normal lifecycle and individual failure scenarios; whether combinations of abort, failure, late reports and block reuse are untested is the hypothesis this lab checks.
 
 ## Known upstream issues and RFCs
 
