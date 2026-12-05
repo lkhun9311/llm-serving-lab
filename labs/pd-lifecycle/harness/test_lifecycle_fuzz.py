@@ -57,35 +57,42 @@ PROFILES = {
 }
 
 
-def is_known_65131(err, cfg) -> bool:
-    """vllm#65131: a sync load failure under the async scheduler with the
-    recompute policy leaves an output placeholder behind, so a request that held
-    a block whose sync load failed stays RUNNING and never drains. Fixed by vllm#65159.
+def stalled_65131(stuck: dict) -> list[str]:
+    """Requests with the vllm#65131 signature: RUNNING, an output placeholder
+    left behind, and a block whose sync load was reported failed."""
+    return [
+        rid
+        for rid, s in stuck.items()
+        if s["status"] == "RUNNING"
+        and s["num_output_placeholders"] > 0
+        and s["held_sync_invalid_block"]
+    ]
 
-    Requests starved behind a stalled one (no placeholder)
-    are allowed only when at least one stalled request is present.
-    Matches only that signature; any other failure is not excused.
+
+def is_known_65131(err, cfg, fuzz, rounds: int = 5) -> bool:
+    """vllm#65131 under the async scheduler and the recompute policy; fixed by
+    vllm#65159.
+
+    Every stuck request must either carry the signature, or drain cleanly once
+    the signature requests are aborted (it was only waiting behind them).
+    The extra drain keeps injecting sync failures, so a released run may stall
+    again with the same signature; that repeats for at most `rounds` rounds.
+    Any other failure is not excused.
     """
     if not (cfg.async_scheduling and cfg.policy == "recompute"):
         return False
-    if err.kind != "did_not_drain" or not err.stuck:
-        return False
-    def stalled(s):
-        return (
-            s["status"] == "RUNNING"
-            and s["num_output_placeholders"] > 0
-            and s["held_sync_invalid_block"]
-        )
-
-    def starved(s):
-        # Under block pressure, other requests wait behind the stalled one's blocks.
-        # They hold no placeholder, though one may have recovered from its own sync load failure.
-        return s["num_output_placeholders"] == 0
-
-    stuck = list(err.stuck.values())
-    return any(stalled(s) for s in stuck) and all(
-        stalled(s) or starved(s) for s in stuck
-    )
+    for _ in range(rounds):
+        if err.kind != "did_not_drain" or not err.stuck:
+            return False
+        stalled = stalled_65131(err.stuck)
+        if not stalled:
+            return False
+        if len(stalled) == len(err.stuck):
+            return True
+        err = fuzz.release_and_drain(stalled)
+        if err is None:
+            return True
+    return False
 
 
 def run_seeds(cfg_kwargs: dict) -> tuple[int, list[str]]:
@@ -93,10 +100,11 @@ def run_seeds(cfg_kwargs: dict) -> tuple[int, list[str]]:
     known, unknown = 0, []
     for seed in SEEDS:
         cfg = Config(**cfg_kwargs)
+        fuzz = LifecycleFuzz(seed, cfg)
         try:
-            LifecycleFuzz(seed, cfg).run()
+            fuzz.run()
         except InvariantError as e:
-            if is_known_65131(e, cfg):
+            if is_known_65131(e, cfg, fuzz):
                 known += 1
             else:
                 unknown.append(str(e).split("\n", 1)[0])
@@ -131,7 +139,8 @@ def test_pressure_profile_preempts():
         with patch.object(Scheduler, "_preempt_request", counting):
             LifecycleFuzz(seed, Config(policy="fail", **PROFILES["pressure"])).run()
         runs_with_preemption += count["n"] > before
-    assert runs_with_preemption >= len(SEEDS) // 2, (
+    threshold = max(1, -(-len(SEEDS) // 2))
+    assert runs_with_preemption >= threshold, (
         f"only {runs_with_preemption}/{len(SEEDS)} runs preempted"
     )
 
@@ -146,13 +155,19 @@ def test_mutation_list_matches_module():
     assert sorted(MUTATIONS) == MUTATION_NAMES
 
 
+@pytest.mark.parametrize("policy", ["fail", "recompute"])
 @pytest.mark.parametrize("name", MUTATION_NAMES)
-def test_each_mutation_is_caught(name):
+def test_each_mutation_is_caught(name, policy):
+    """Under `recompute` the vllm#65131 release path is active, so this also
+    checks that excusing the known stall does not hide an injected defect."""
     caught = 0
     for seed in SEEDS:
+        cfg = Config(policy=policy, **PROFILES["pressure"])
+        fuzz = LifecycleFuzz(seed, cfg)
         with MUTATIONS[name]():
             try:
-                LifecycleFuzz(seed, Config(policy="fail")).run()
-            except InvariantError:
-                caught += 1
-    assert caught > 0, f"mutation {name} survived {len(SEEDS)} seeds"
+                fuzz.run()
+            except InvariantError as e:
+                if not is_known_65131(e, cfg, fuzz):
+                    caught += 1
+    assert caught > 0, f"mutation {name} survived {len(SEEDS)} seeds ({policy})"

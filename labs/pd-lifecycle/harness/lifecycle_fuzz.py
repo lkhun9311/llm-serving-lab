@@ -37,10 +37,17 @@ class InvariantError(AssertionError):
     drain, so a known upstream defect can be matched by its exact signature.
     """
 
-    def __init__(self, msg: str, kind: str = "", stuck: dict | None = None):
+    def __init__(
+        self,
+        msg: str,
+        kind: str = "",
+        stuck: dict | None = None,
+        free_blocks: int | None = None,
+    ):
         super().__init__(msg)
         self.kind = kind
         self.stuck = stuck or {}
+        self.free_blocks = free_blocks
 
 
 @dataclass
@@ -352,13 +359,20 @@ class LifecycleFuzz:
                 kind="finish_after_abort",
             )
 
-    def _fail(self, msg: str, kind: str = "", stuck: dict | None = None) -> None:
+    def _fail(
+        self,
+        msg: str,
+        kind: str = "",
+        stuck: dict | None = None,
+        free_blocks: int | None = None,
+    ) -> None:
         tail = "\n  ".join(self.trace[-25:])
         raise InvariantError(
             f"seed={self.seed} policy={self.cfg.policy} "
             f"async={self.cfg.async_scheduling}: {msg}\n  {tail}",
             kind=kind,
             stuck=stuck,
+            free_blocks=free_blocks,
         )
 
     # Driver.
@@ -398,10 +412,13 @@ class LifecycleFuzz:
                 }
                 for rid, req in self.sched.requests.items()
             }
+            free = self.sched.kv_cache_manager.block_pool.get_num_free_blocks()
             self._fail(
-                f"did not drain: stuck={stuck} pending={sorted(self.pending)}",
+                f"did not drain: stuck={stuck} free_blocks={free} "
+                f"pending={sorted(self.pending)}",
                 kind="did_not_drain",
                 stuck=stuck,
+                free_blocks=free,
             )
         # Finished IDs reach the worker in the next SchedulerOutput, so one
         # empty step is part of a normal shutdown, not a leak.
@@ -415,6 +432,22 @@ class LifecycleFuzz:
             assert_scheduler_empty(self.sched)
         except AssertionError as e:
             self._fail(f"assert_scheduler_empty failed: {e!r}")
+
+    def release_and_drain(self, req_ids: list[str]) -> InvariantError | None:
+        """Abort the given requests and drain again with every invariant on.
+
+        Used after a failed drain to test whether the remaining requests were
+        only waiting behind these.
+        Returns None when everything else drained cleanly, else the new failure.
+        """
+        self.sched.finish_requests(req_ids, RequestStatus.FINISHED_ABORTED)
+        self.aborted.update(req_ids)
+        self.trace.append(f"release {req_ids}")
+        try:
+            self.drain()
+        except InvariantError as e:
+            return e
+        return None
 
     def _leftovers(self) -> dict[str, object]:
         s = self.sched
