@@ -13,15 +13,25 @@ import sys
 import pytest
 
 ROOT = os.environ.get("VLLM_ROOT")
-if not ROOT:
-    pytest.skip("VLLM_ROOT is not set; vLLM fuzz tests not run", allow_module_level=True)
 
-os.environ.setdefault("HF_HUB_OFFLINE", "1")
-sys.path.insert(0, ROOT)
-sys.path.insert(0, os.path.dirname(__file__))
+# Each test is skipped, not the module, so pytest reports "N skipped" with this
+# reason and exits 0 instead of collecting nothing.
+pytestmark = pytest.mark.skipif(
+    not ROOT, reason="VLLM_ROOT is not set; vLLM fuzz tests not run"
+)
 
-from lifecycle_fuzz import Config, InvariantError, LifecycleFuzz  # noqa: E402
-from mutations import MUTATIONS  # noqa: E402
+MUTATION_NAMES = [
+    "ignore_abort_of_running_requests",
+    "keep_blocks_of_aborted_requests",
+    "skip_one_ref_decrement",
+]
+
+if ROOT:
+    os.environ.setdefault("HF_HUB_OFFLINE", "1")
+    sys.path.insert(0, ROOT)
+    sys.path.insert(0, os.path.dirname(__file__))
+    from lifecycle_fuzz import Config, InvariantError, LifecycleFuzz
+    from mutations import MUTATIONS
 
 SEEDS = range(int(os.environ.get("FUZZ_SEEDS", "30")))
 CONFIGS = [
@@ -32,7 +42,7 @@ CONFIGS = [
 ]
 
 
-def is_known_65131(err: InvariantError, cfg: Config) -> bool:
+def is_known_65131(err, cfg) -> bool:
     """vllm#65131: a sync load failure under the async scheduler with the
     recompute policy leaves an output placeholder behind, so a request that held
     a block whose sync load failed stays RUNNING and never drains. Fixed by vllm#65159.
@@ -78,7 +88,11 @@ def test_vllm_65131_still_reproduces():
     assert known > 0, "vllm#65131 no longer reproduces; update the pinned commit"
 
 
-@pytest.mark.parametrize("name", sorted(MUTATIONS))
+def test_mutation_list_matches_module():
+    assert sorted(MUTATIONS) == MUTATION_NAMES
+
+
+@pytest.mark.parametrize("name", MUTATION_NAMES)
 def test_each_mutation_is_caught(name):
     caught = 0
     for seed in SEEDS:

@@ -25,7 +25,7 @@ jobs:
         # Until the first lab lands, that is the only accepted non-zero status.
         run: |
           set +e
-          pytest -q
+          pytest -q -rs
           status=$?
           if [ "$status" -eq 5 ] && [ -z "$(find . -name 'test_*.py' -not -path './.venv/*')" ]; then
             echo "No tests yet."
