@@ -1,8 +1,21 @@
 # pd-lifecycle
 
-Question: do combinations of abort, KV load failure, late completion and block reuse in vLLM's P/D path leave the scheduler in an inconsistent state that upstream tests do not reach?
-
 Tracking issue: #3.
+
+## Abstract
+
+| Part | Text |
+|---|---|
+| Background | In prefill/decode disaggregated serving, the decode worker loads KV blocks computed elsewhere, and a request can be aborted, fail to load, or finish loading late while those blocks are shared or reused. |
+| Gap | vLLM's unit tests in this area cover the normal lifecycle and individual failure scenarios. About 35 open issues report cases found one at a time, several by contributors with their own harnesses. |
+| Purpose | Find out whether combinations of abort, load failure, late reports and block reuse leave the scheduler in a state that no open issue describes. |
+| Method | A fault-injecting connector on vLLM's scheduler test utilities, a generator of short step sequences over those events, invariants checked after every step, and one mutation per invariant to prove it can fail. CPU only, vLLM pinned to `d4d5313`. |
+| Results | None yet. |
+| Significance | A confirmed case becomes an upstream issue with a reproduction and a fix; a null result bounds which combinations are already safe at this commit. |
+
+Keywords: P/D disaggregation, KV transfer, fault injection, vLLM scheduler
+
+Question: do combinations of abort, KV load failure, late completion and block reuse in vLLM's P/D path leave the scheduler in an inconsistent state that upstream tests do not reach?
 
 ## Pinned upstream
 
