@@ -83,7 +83,8 @@ Worker contract the simulation follows, so a violation is the scheduler's and no
 
 - one load per request, reported exactly once, including after an abort;
 - a failed block is reported only from the range the connector actually granted, not from the local prefix hit;
-- a sync load fails in the forward pass of the step that first schedules it.
+- a sync load fails in the forward pass of the step that first schedules it, whichever event caused that step;
+- request IDs restart at 1 in every run, so a failing seed reproduces when run alone.
 
 Invariants after every event: each block's `ref_cnt` equals the number of requests holding it; no held block is in the free queue; no request finishes twice; no request reports a finish after an abort.
 At the end every load is reported, the scheduler is stepped until empty, and both the harness's own leftover list and vLLM's `assert_scheduler_empty` must pass.

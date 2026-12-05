@@ -80,6 +80,8 @@ class LifecycleFuzz:
         self.pending: dict[str, _Load] = {}
         self.sync_loaded: set[str] = set()
         self.load_started: set[str] = set()
+        # Request IDs restart at 1 in every run, so a seed reproduces alone.
+        self.next_id = 0
         self.local_hit: dict[str, int] = {}
         self.granted: dict[str, int] = {}
         # Finish outputs seen after the request was aborted from outside.
@@ -124,7 +126,9 @@ class LifecycleFuzz:
         n_blocks = self.rng.randint(2, self.cfg.max_prompt_blocks)
         shared = self.rng.choice([0, BLOCK_SIZE, 2 * BLOCK_SIZE])
         num_tokens = n_blocks * BLOCK_SIZE + self.rng.randint(1, BLOCK_SIZE - 1)
+        self.next_id += 1
         req = create_request(
+            request_id=self.next_id,
             num_tokens=num_tokens,
             common_prefix_len=min(shared, num_tokens - 1),
             max_tokens=self.cfg.max_tokens,
@@ -156,20 +160,30 @@ class LifecycleFuzz:
                 self.load_started.add(rid)
                 self.pending[rid] = _Load(rid, True)
 
-    def _step(self) -> None:
+    def _model_step(
+        self,
+        finished_recving: set[str] | None = None,
+        invalid_block_ids: set[int] | None = None,
+        failed_recving: set[str] | None = None,
+    ) -> tuple[list[str], list[str]]:
+        """Run one scheduler step and its simulated forward pass.
+
+        Every path that advances the engine goes through here, so a sync load
+        is performed (and may fail) in the forward pass of the step that first
+        schedules it, whichever event caused the step.
+        Load reports from the worker ride on the same model output.
+        """
         out = self.sched.schedule()
         self._start_new_loads()
         scheduled = list(out.num_scheduled_tokens)
-        # Sync loads run inside the forward pass of the step that scheduled them.
-        invalid: set[int] = set()
+        invalid = set(invalid_block_ids or ())
         failed_sync: list[str] = []
         for rid in scheduled:
             req = self.sched.requests.get(rid)
             if req is None or self.async_load.get(rid, True):
                 continue
-            if not self.external.get(rid, 0) or rid in self.sync_loaded:
+            if not self.granted.get(rid, 0) or rid in self.sync_loaded:
                 continue
-            # The first forward pass of a sync-load request performs the load.
             self.sync_loaded.add(rid)
             if self.rng.random() < 0.3:
                 ids = self._external_block_ids(req)
@@ -185,7 +199,13 @@ class LifecycleFuzz:
                 >= req.num_prompt_tokens
             )
             sampled.append([0] if done_prefill else [])
-        kv_out = KVConnectorOutput(invalid_block_ids=invalid) if invalid else None
+        kv_out = None
+        if finished_recving or invalid or failed_recving:
+            kv_out = KVConnectorOutput(
+                finished_recving=set(finished_recving or ()),
+                invalid_block_ids=invalid,
+                failed_recving=set(failed_recving or ()),
+            )
         mro = ModelRunnerOutput(
             req_ids=scheduled,
             sampled_token_ids=sampled,
@@ -194,11 +214,12 @@ class LifecycleFuzz:
             pooler_output=None,
             kv_connector_output=kv_out,
         )
-        engine_outputs = self.sched.update_from_output(out, mro)
-        self._record_finishes(engine_outputs)
-        self.trace.append(
-            f"step scheduled={scheduled} sync_invalid={failed_sync}"
-        )
+        self._record_finishes(self.sched.update_from_output(out, mro))
+        return scheduled, failed_sync
+
+    def _step(self) -> None:
+        scheduled, failed_sync = self._model_step()
+        self.trace.append(f"step scheduled={scheduled} sync_invalid={failed_sync}")
 
     def _external_block_ids(self, req: Request) -> list[int]:
         rid = req.request_id
@@ -211,7 +232,7 @@ class LifecycleFuzz:
         if not self.pending:
             self.trace.append("report none-pending")
             return
-        rid = self.rng.choice(sorted(self.pending))
+        rid = self.rng.choice(sorted(self.pending, key=self._order))
         kind = self.rng.choice(["ok", "ok", "invalid_block", "failed_request"])
         req = self.sched.requests.get(rid)
         invalid: set[int] = set()
@@ -223,46 +244,17 @@ class LifecycleFuzz:
         elif kind == "failed_request":
             failed.add(rid)
         del self.pending[rid]
-        kv_out = KVConnectorOutput(
-            finished_recving={rid},
-            invalid_block_ids=invalid,
-            failed_recving=failed,
-        )
-        mro = ModelRunnerOutput(
-            req_ids=[],
-            sampled_token_ids=[],
-            logprobs=None,
-            prompt_logprobs_dict={},
-            pooler_output=None,
-            kv_connector_output=kv_out,
-        )
         # A report arrives with the next model step, which may schedule nothing.
-        out = self.sched.schedule()
-        self._start_new_loads()
-        # Requests scheduled in this step still need their own tokens.
-        sampled_ids = list(out.num_scheduled_tokens)
-        if sampled_ids:
-            mro = ModelRunnerOutput(
-                req_ids=sampled_ids,
-                sampled_token_ids=[
-                    [0]
-                    if self.sched.requests[r].num_computed_tokens
-                    + out.num_scheduled_tokens[r]
-                    >= self.sched.requests[r].num_prompt_tokens
-                    else []
-                    for r in sampled_ids
-                ],
-                logprobs=None,
-                prompt_logprobs_dict={},
-                pooler_output=None,
-                kv_connector_output=kv_out,
-            )
-        engine_outputs = self.sched.update_from_output(out, mro)
-        self._record_finishes(engine_outputs)
+        scheduled, failed_sync = self._model_step({rid}, invalid, failed)
         self.trace.append(
             f"report {rid} kind={kind} invalid={sorted(invalid)} "
-            f"aborted={rid in self.aborted} scheduled={sampled_ids}"
+            f"aborted={rid in self.aborted} scheduled={scheduled} "
+            f"sync_invalid={failed_sync}"
         )
+
+    @staticmethod
+    def _order(rid: str) -> int:
+        return int(rid.rsplit("-", 1)[1])
 
     def _abort(self) -> None:
         live = [r for r in self.all_ids if r in self.sched.requests]
@@ -334,29 +326,12 @@ class LifecycleFuzz:
         """Report every outstanding load and step until nothing is left."""
         for _ in range(max_steps):
             if self.pending:
-                rid = sorted(self.pending)[0]
+                rid = min(self.pending, key=self._order)
                 del self.pending[rid]
-                kv_out = KVConnectorOutput(finished_recving={rid})
-                out = self.sched.schedule()
-                self._start_new_loads()
-                ids = list(out.num_scheduled_tokens)
-                mro = ModelRunnerOutput(
-                    req_ids=ids,
-                    sampled_token_ids=[
-                        [0]
-                        if self.sched.requests[r].num_computed_tokens
-                        + out.num_scheduled_tokens[r]
-                        >= self.sched.requests[r].num_prompt_tokens
-                        else []
-                        for r in ids
-                    ],
-                    logprobs=None,
-                    prompt_logprobs_dict={},
-                    pooler_output=None,
-                    kv_connector_output=kv_out,
+                scheduled, failed_sync = self._model_step({rid})
+                self.trace.append(
+                    f"drain report {rid} scheduled={scheduled} sync_invalid={failed_sync}"
                 )
-                self._record_finishes(self.sched.update_from_output(out, mro))
-                self.trace.append(f"drain report {rid} scheduled={ids}")
             elif self.sched.requests:
                 self._step()
             else:
