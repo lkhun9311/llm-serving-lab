@@ -10,7 +10,7 @@ Tracking issue: #3.
 | Gap | vLLM's unit tests in this area cover the normal lifecycle and individual failure scenarios. About 35 open issues report cases found one at a time, several by contributors with their own harnesses. |
 | Purpose | Find out whether combinations of abort, load failure, late reports and block reuse leave the scheduler in a state that no open issue describes. |
 | Method | A fault-injecting connector on vLLM's scheduler test utilities, a generator of short step sequences over those events, invariants checked after every step, and one mutation per invariant to prove it can fail. CPU only, vLLM pinned to `d4d5313`. |
-| Results | At vLLM `d4d5313`, 200 seeds of 60 events per configuration. Sync scheduler: no violation under either failure policy. Async scheduler (the GPU default): `fail` policy clean; `recompute` policy leaves a request that never drains in 65/200 seeds, because a sync load failure leaves an output placeholder behind. That is the root cause of the open issue vllm#65131, which reports it as an assertion; with the open fix vllm#65159 applied, 200/200 drain. No new upstream defect yet. Three injected defects are each caught under the async scheduler with the `fail` policy: block leak of aborted requests 30/30 seeds, skipped reference decrement 30/30, dropped abort of a running request 20/30. |
+| Results | At vLLM `d4d5313`, 200 seeds of 60 events per configuration, in three profiles (default, block pressure where every run preempts, and pressure with chunked prefill). Sync scheduler: no violation. Async scheduler (the GPU default): `fail` policy clean; `recompute` policy leaves requests that never drain in 65/200 (default), 51/200 (pressure) and 39/200 (pressure, chunked) seeds. Every one has a request stalled with an output placeholder after a sync load failure, the root cause of the open issue vllm#65131; with the open fix vllm#65159 applied, all drain. No new upstream defect yet. Three injected defects are each caught: block leak of aborted requests 30/30 seeds, skipped reference decrement 30/30, dropped abort of a running request 20/30. |
 | Significance | A confirmed case becomes an upstream issue with a reproduction and a fix; a null result bounds which combinations are already safe at this commit. |
 
 Keywords: P/D disaggregation, KV transfer, fault injection, vLLM scheduler
@@ -102,11 +102,15 @@ CI does not install vLLM, so these tests are skipped there with the reason print
 
 Stalls matching vllm#65131 are recognised by their exact signature: async scheduler, `recompute` policy, the request did not drain, is RUNNING, holds an output placeholder, and held a block whose sync load was reported failed. Requests hit only by invalid blocks from async load reports are not excused. Any other failure in any configuration fails the test. A separate test fails once the pinned vLLM no longer reproduces vllm#65131, which is the signal to move the pin.
 
-Limits of the current event model: no preemption pressure tuning, no chunked prefill, no multiple KV cache groups, no `finished_sending` (producer side), and load reports never arrive out of order with schedule steps.
+Profiles: `default`; `pressure` (20 blocks, 32 output tokens, more arrivals), where every run preempts and a test fails if fewer than half do; `pressure_chunked` (the same with a 64-token batch budget).
+
+The simulated connector is vLLM's `create_mock_connector`, a bare `Mock`. Its unset methods return a truthy `Mock`, and a truthy `has_pending_block_frees()` makes the scheduler skip preemption. Every method the scheduler reads is pinned to the `KVConnectorBase_V1` consumer default; before that, a block-pressure run that could not preempt looked like a new deadlock.
+
+Limits of the current event model: no multiple KV cache groups, no `finished_sending` (producer side), and load reports never arrive out of order with schedule steps.
 
 ## Next
 
-1. Widen the event model to the limits above, starting with preemption and late failure reports for requests already rescheduled.
+1. Widen the event model to the remaining limits: producer-side `finished_sending`, then hybrid layouts with multiple KV cache groups.
 
 ## Earlier plan
 

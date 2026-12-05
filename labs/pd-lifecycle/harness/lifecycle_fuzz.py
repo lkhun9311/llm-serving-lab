@@ -50,6 +50,8 @@ class Config:
     # Set it explicitly so the result does not depend on which platform vLLM detects.
     async_scheduling: bool = True
     num_blocks: int = 64
+    # Below the longest prompt plus its output, chunked prefill splits prefills.
+    max_num_batched_tokens: int = 4096
     steps: int = 60
     max_prompt_blocks: int = 6
     max_tokens: int = 3
@@ -79,7 +81,7 @@ class LifecycleFuzz:
         self.rng = random.Random(seed)
         vllm_config = create_vllm_config(
             kv_load_failure_policy=self.cfg.policy,
-            max_num_batched_tokens=4096,
+            max_num_batched_tokens=self.cfg.max_num_batched_tokens,
             max_num_seqs=16,
             block_size=BLOCK_SIZE,
         )
@@ -114,6 +116,19 @@ class LifecycleFuzz:
         c.get_loaded_kv_cache_group_ids.return_value = (0,)
         c.request_finished.return_value = (False, None)
         c.take_events.return_value = ()
+        # A bare Mock returns a truthy Mock for any method, which silently changes scheduling.
+        # For example, a truthy has_pending_block_frees() disables preemption.
+        # Every method the scheduler reads is pinned to the KVConnectorBase_V1 consumer default.
+        c.has_pending_block_frees.return_value = False
+        c.has_pending_push_work.return_value = False
+        c.requires_kv_delivery.return_value = False
+        c.register_finished_partial_tail.return_value = False
+        c.get_kv_connector_stats.return_value = None
+        c.request_finished_all_groups.return_value = (False, None)
+        c.on_new_request.return_value = None
+        c.may_load_async.side_effect = lambda request: self.async_load.get(
+            request.request_id, True
+        ) and bool(self.external.get(request.request_id, 0))
 
         def matched(request: Request, num_computed_tokens: int):
             rid = request.request_id
