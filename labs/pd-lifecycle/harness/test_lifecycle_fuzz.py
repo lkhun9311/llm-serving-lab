@@ -3,16 +3,25 @@
 These need VLLM_ROOT pointing at a vLLM checkout with its Python dependencies
 installed. Without it they are skipped with that reason, and the skip is
 visible in the pytest summary; CI does not install vLLM.
+
+VLLM_FIX_ROOT points at the same commit with the open fix vllm#65159 applied.
+A failure on VLLM_ROOT counts as that known defect only if the same seed,
+config and mutation pass on VLLM_FIX_ROOT in a separate process.
+Without VLLM_FIX_ROOT every failure counts as unknown.
 """
 
 from __future__ import annotations
 
+import json
 import os
+import subprocess
 import sys
 
 import pytest
 
 ROOT = os.environ.get("VLLM_ROOT")
+FIX_ROOT = os.environ.get("VLLM_FIX_ROOT")
+HERE = os.path.dirname(os.path.abspath(__file__))
 
 # Each test is skipped, not the module, so pytest reports "N skipped" with this
 # reason and exits 0 instead of collecting nothing.
@@ -57,58 +66,51 @@ PROFILES = {
 }
 
 
-def stalled_65131(stuck: dict) -> list[str]:
-    """Requests with the vllm#65131 signature: RUNNING, an output placeholder
-    left behind, and a block whose sync load was reported failed."""
-    return [
-        rid
-        for rid, s in stuck.items()
-        if s["status"] == "RUNNING"
-        and s["num_output_placeholders"] > 0
-        and s["held_sync_invalid_block"]
-    ]
+def replay_on_fix(cfg_kwargs: dict, seeds: list[int], mutation: str | None) -> dict:
+    """Run seeds on VLLM_FIX_ROOT in a separate process; seed -> passed there."""
+    if not FIX_ROOT or not seeds:
+        return {}
+    env = dict(os.environ, VLLM_ROOT=FIX_ROOT, HF_HUB_OFFLINE="1")
+    env.pop("MUTATION", None)
+    if mutation:
+        env["MUTATION"] = mutation
+    proc = subprocess.run(
+        [sys.executable, os.path.join(HERE, "replay.py"), json.dumps(cfg_kwargs)]
+        + [str(s) for s in seeds],
+        env=env,
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    lines = [line for line in proc.stdout.splitlines() if line.startswith("{")]
+    if proc.returncode != 0 or len(lines) != len(seeds):
+        raise RuntimeError(
+            f"replay failed with exit {proc.returncode}: {proc.stderr[-500:]}"
+        )
+    return {r["seed"]: r["ok"] for r in map(json.loads, lines)}
 
 
-def is_known_65131(err, cfg, fuzz, rounds: int = 5) -> bool:
-    """vllm#65131 under the async scheduler and the recompute policy; fixed by
-    vllm#65159.
+def run_seeds(cfg_kwargs: dict, mutation: str | None = None) -> tuple[int, list[str]]:
+    """Run every seed; return the count of known failures and the unknown ones.
 
-    Every stuck request must either carry the signature, or drain cleanly once
-    the signature requests are aborted (it was only waiting behind them).
-    The extra drain keeps injecting sync failures, so a released run may stall
-    again with the same signature; that repeats for at most `rounds` rounds.
-    Any other failure is not excused.
+    A failure is known (vllm#65131) only if the same seed, config and mutation
+    pass on the fixed checkout.
     """
-    if not (cfg.async_scheduling and cfg.policy == "recompute"):
-        return False
-    for _ in range(rounds):
-        if err.kind != "did_not_drain" or not err.stuck:
-            return False
-        stalled = stalled_65131(err.stuck)
-        if not stalled:
-            return False
-        # Release even when every stuck request matches.
-        # That way the final leak and emptiness checks still run after the known stall is removed.
-        err = fuzz.release_and_drain(stalled)
-        if err is None:
-            return True
-    return False
-
-
-def run_seeds(cfg_kwargs: dict) -> tuple[int, list[str]]:
-    """Run every seed; return the count of known failures and the unknown ones."""
-    known, unknown = 0, []
+    failed: dict[int, str] = {}
     for seed in SEEDS:
-        cfg = Config(**cfg_kwargs)
-        fuzz = LifecycleFuzz(seed, cfg)
+        fuzz = LifecycleFuzz(seed, Config(**cfg_kwargs))
         try:
-            fuzz.run()
-        except InvariantError as e:
-            if is_known_65131(e, cfg, fuzz):
-                known += 1
+            if mutation:
+                with MUTATIONS[mutation]():
+                    fuzz.run()
             else:
-                unknown.append(str(e).split("\n", 1)[0])
-    return known, unknown
+                fuzz.run()
+        except InvariantError as e:
+            failed[seed] = str(e).split("\n", 1)[0]
+    on_fix = replay_on_fix(cfg_kwargs, sorted(failed), mutation)
+    known = [s for s in failed if on_fix.get(s)]
+    unknown = [msg for s, msg in failed.items() if not on_fix.get(s)]
+    return len(known), unknown
 
 
 @pytest.mark.parametrize("profile", sorted(PROFILES))
@@ -145,6 +147,7 @@ def test_pressure_profile_preempts():
     )
 
 
+@pytest.mark.skipif(not FIX_ROOT, reason="VLLM_FIX_ROOT is not set")
 def test_vllm_65131_still_reproduces():
     """Fails once the pinned vLLM includes a fix: the signal to move the pin."""
     known, _ = run_seeds({"policy": "recompute", "async_scheduling": True})
@@ -158,16 +161,9 @@ def test_mutation_list_matches_module():
 @pytest.mark.parametrize("policy", ["fail", "recompute"])
 @pytest.mark.parametrize("name", MUTATION_NAMES)
 def test_each_mutation_is_caught(name, policy):
-    """Under `recompute` the vllm#65131 release path is active, so this also
-    checks that excusing the known stall does not hide an injected defect."""
-    caught = 0
-    for seed in SEEDS:
-        cfg = Config(policy=policy, **PROFILES["pressure"])
-        fuzz = LifecycleFuzz(seed, cfg)
-        with MUTATIONS[name]():
-            try:
-                fuzz.run()
-            except InvariantError as e:
-                if not is_known_65131(e, cfg, fuzz):
-                    caught += 1
-    assert caught > 0, f"mutation {name} survived {len(SEEDS)} seeds ({policy})"
+    """The replay on the fixed checkout carries the same mutation, so a
+    mutation-caused failure is never excused as vllm#65131."""
+    _, unknown = run_seeds(
+        {"policy": policy, **PROFILES["pressure"]}, mutation=name
+    )
+    assert unknown, f"mutation {name} survived {len(SEEDS)} seeds ({policy})"
