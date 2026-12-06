@@ -169,12 +169,18 @@ class LifecycleFuzz:
 
         def matched(request: Request, num_computed_tokens: int):
             rid = request.request_id
-            # Preemption resets num_computed_tokens, so each attempt looks up again.
+            # Preemption resets num_computed_tokens, so each attempt starts fresh.
+            # A request that was looked up but not admitted is looked up again on
+            # a later schedule(), and a real connector answers that call too.
+            # The answer is recomputed from the current local hit each time.
+            # Once this attempt's load has started, the connector offers nothing more.
+            # A failed load is then recomputed locally instead of loaded again.
             attempt = (rid, request.num_preemptions)
-            if attempt in self.looked_up:
+            if attempt in self.load_started or attempt in self.sync_loaded:
                 return 0, False
-            self.looked_up.add(attempt)
-            self.ext_blocks.pop(rid, None)
+            if attempt not in self.looked_up:
+                self.looked_up.add(attempt)
+                self.ext_blocks.pop(rid, None)
             ext = self.external.get(rid, 0)
             # The connector can only offer full blocks beyond the local hit,
             # and never the whole prompt.
