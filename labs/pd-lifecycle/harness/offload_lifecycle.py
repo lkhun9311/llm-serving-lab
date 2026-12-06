@@ -27,11 +27,18 @@ import random
 from collections import Counter
 from dataclasses import dataclass, field
 
-from tests.v1.kv_connector.unit.offloading_connector.utils import RequestRunner
+import torch
+
+from tests.v1.kv_connector.unit.offloading_connector.utils import (
+    RequestRunner,
+    make_kv_cache_group,
+    sliding_window_layer,
+)
 from vllm.distributed.kv_transfer.kv_connector.v1.offloading.common import (
     OffloadingWorkerMetadata,
 )
 from vllm.sampling_params import SamplingParams
+from vllm.v1.kv_cache_interface import AttentionSpec
 from vllm.v1.kv_offload.base import GPULoadStoreSpec
 from vllm.v1.kv_offload.cpu.manager import CPUOffloadingManager
 from vllm.v1.outputs import KVConnectorOutput, ModelRunnerOutput
@@ -65,7 +72,11 @@ class Config:
     fail_load_rate: float = 0.2
     sync_load_budget_bytes: int = 0
     blocks_per_chunk: int = 1
+    # vLLM's default is True; RequestRunner defaults to False for older tests.
+    offload_prompt_only: bool = False
     token_budget: int | None = None
+    # A second KV group with this sliding window, or a single full-attention group.
+    sliding_window: int | None = None
     complete_rate: float = 0.5
     weights: dict[str, int] = field(default_factory=lambda: {"add": 3, "step": 6, "abort": 1})
 
@@ -90,7 +101,11 @@ class OffloadLifecycle:
             num_gpu_blocks=cfg.num_gpu_blocks,
             async_scheduling=cfg.async_scheduling,
             blocks_per_chunk=cfg.blocks_per_chunk,
-            extra_config_overrides={"sync_load_budget_bytes": cfg.sync_load_budget_bytes},
+            kv_cache_groups=self._groups(),
+            extra_config_overrides={
+                "sync_load_budget_bytes": cfg.sync_load_budget_bytes,
+                "offload_prompt_only": cfg.offload_prompt_only,
+            },
         )
         self.manager = CPUOffloadingManager(num_chunks=cfg.num_cpu_chunks, enable_events=True)
         self.runner.connector_scheduler.manager = self.manager
@@ -119,6 +134,21 @@ class OffloadLifecycle:
         self.trace: list[str] = []
         self.stats: Counter[str] = Counter()
 
+    def _groups(self):
+        """KV groups: full attention, plus sliding window when configured."""
+        if self.cfg.sliding_window is None:
+            self.windows: list[int | None] = [None]
+            return None
+        spec = {"block_size": self.cfg.block_size, "num_kv_heads": 1, "head_size": 1}
+        spec["dtype"] = torch.float32
+        self.windows = [None, self.cfg.sliding_window]
+        return [
+            make_kv_cache_group(["full"], AttentionSpec(**spec)),
+            make_kv_cache_group(
+                ["swa"], sliding_window_layer(sliding_window=self.cfg.sliding_window, **spec)
+            ),
+        ]
+
     # Backend.
 
     def _wrap_handler(self) -> None:
@@ -134,6 +164,7 @@ class OffloadLifecycle:
             snap = [list(self.gpu.get(b, [GARBAGE] * self.cfg.block_size)) for b in blocks]
             self.jobs[job_id] = _Job("store", blocks, chunks, snapshot=snap)
             self.stats["store"] += 1
+            self.trace.append(f"  submit store {job_id} blocks={blocks} slots={chunks}")
             return ok
 
         def load(job_id, src_spec, device_ptrs, expedited=False):
@@ -143,6 +174,9 @@ class OffloadLifecycle:
             chunks = self._slots(gpu_spec, src_spec, job_id)
             self.jobs[job_id] = _Job("load", blocks, chunks)
             self.stats["sync_load" if expedited else "async_load"] += 1
+            self.trace.append(
+                f"  submit load {job_id} blocks={blocks} slots={chunks} sync={expedited}"
+            )
             # A sync load failure is fatal by design, so only async loads fail.
             if not expedited and self.rng.random() < self.cfg.fail_load_rate:
                 h._failing_jobs.add(job_id)
@@ -176,19 +210,26 @@ class OffloadLifecycle:
     def _slots(self, gpu_spec: GPULoadStoreSpec, cpu_spec, job_id: int) -> list:
         """CPU slots (chunk, block within chunk) aligned with the GPU blocks.
 
-        The first GPU block may start inside its chunk, as in vLLM's own
-        offloading tests, so the leading slots of the first chunk are skipped.
+        GPU blocks and chunks are both ordered by KV group.
+        Within a group the first GPU block may start inside its chunk, so the
+        leading slots of that chunk are skipped.
+        This mirrors RequestRunner._parse_transfers in vLLM's offloading tests.
         """
         bpc = self.cfg.blocks_per_chunk
-        skip = int(gpu_spec.block_indices[0]) % bpc if bpc > 1 else 0
-        slots = [(int(c), i) for c in cpu_spec.block_ids for i in range(bpc)][skip:]
-        n = len(gpu_spec.block_ids)
-        if len(slots) < n or len(slots) - n >= bpc:
+        slots = [(int(c), i) for c in cpu_spec.block_ids for i in range(bpc)]
+        sizes = gpu_spec.group_sizes or [len(gpu_spec.block_ids)]
+        at = 0
+        for size, first in zip(sizes, gpu_spec.block_indices, strict=True):
+            skip = int(first) % bpc
+            del slots[at : at + skip]
+            at += size
+        if at != len(gpu_spec.block_ids) or at != len(slots):
             self._fail(
-                f"job {job_id} maps {n} GPU blocks to {len(slots)} chunk slots",
+                f"job {job_id} maps {len(gpu_spec.block_ids)} GPU blocks "
+                f"(groups {list(sizes)}) to {len(slots)} chunk slots",
                 "transfer_shape",
             )
-        return slots[:n]
+        return slots
 
     def _busy(self, kind: str) -> set[int]:
         return {b for j in self.jobs.values() if j.kind == kind for b in j.gpu_blocks}
@@ -253,36 +294,55 @@ class OffloadLifecycle:
         bs = self.cfg.block_size
         loading, storing = self._busy("load"), self._busy("store")
         tokens: dict[str, int | None] = {}
+        null = self.sched.kv_cache_manager.block_pool.null_block.block_id
         for rid, n in out.num_scheduled_tokens.items():
             req = self.sched.requests[rid]
-            (block_ids,) = self.sched.kv_cache_manager.get_block_ids(rid)
             end = req.num_computed_tokens
             start = end - n
-            for pos in range(end):
-                b = block_ids[pos // bs]
-                if pos < start:
-                    if b in loading:
-                        self._fail(f"{rid} reads block {b} during a load", "read_during_load")
-                    got = self.gpu.get(b, [GARBAGE] * bs)[pos % bs]
-                    if got != self._hash_at(rid, pos):
-                        self._fail(
-                            f"{rid} reads wrong KV at position {pos} in block {b} "
-                            f"(start={start}, blocks={block_ids})",
-                            "stale_kv",
-                        )
-                else:
-                    if b in loading:
-                        self._fail(f"{rid} writes block {b} during a load", "write_during_load")
-                    if b in storing:
-                        self._fail(f"{rid} writes block {b} during a store", "write_during_store")
-                    content = self.gpu.setdefault(b, [GARBAGE] * bs)
-                    content[pos % bs] = self._hash_at(rid, pos)
+            groups = self.sched.kv_cache_manager.get_block_ids(rid)
+            for block_ids, window in zip(groups, self.windows, strict=True):
+                # A query at position p attends to [p - window + 1, p].
+                lo = 0 if window is None else max(0, start - window + 1)
+                self._forward_group(rid, block_ids, lo, start, end, null, loading, storing)
             if req.is_prefill_chunk:
                 tokens[rid] = None
             else:
                 pending = max(req.num_output_placeholders - 1, 0)
                 tokens[rid] = expected_token(rid, len(req.output_token_ids) + pending)
         return tokens
+
+    def _forward_group(self, rid, block_ids, lo, start, end, null, loading, storing):
+        bs = self.cfg.block_size
+        for pos in range(lo, end):
+            b = block_ids[pos // bs]
+            if b == null:
+                self._fail(
+                    f"{rid} needs position {pos} but holds the null block there "
+                    f"(start={start}, blocks={block_ids})",
+                    "null_block_in_window",
+                )
+            if pos < start:
+                if b in loading:
+                    self._fail(f"{rid} reads block {b} during a load", "read_during_load")
+                got = self.gpu.get(b, [GARBAGE] * bs)[pos % bs]
+                if got != self._hash_at(rid, pos):
+                    self._fail(
+                        f"{rid} reads wrong KV at position {pos} in block {b} "
+                        f"(start={start}, blocks={block_ids})",
+                        "stale_kv",
+                    )
+            else:
+                where = f"position {pos} (start={start}, end={end}, blocks={block_ids})"
+                if b in loading:
+                    self._fail(
+                        f"{rid} writes block {b} during a load at {where}", "write_during_load"
+                    )
+                if b in storing:
+                    self._fail(
+                        f"{rid} writes block {b} during a store at {where}", "write_during_store"
+                    )
+                content = self.gpu.setdefault(b, [GARBAGE] * bs)
+                content[pos % bs] = self._hash_at(rid, pos)
 
     def _engine_step(self) -> list[str]:
         out = self.sched.schedule()
@@ -345,12 +405,12 @@ class OffloadLifecycle:
 
     def check(self) -> None:
         pool = self.sched.kv_cache_manager.block_pool
-        mgr = self.sched.kv_cache_manager.coordinator.single_type_managers[0]
         holders: Counter[int] = Counter()
-        for blocks in mgr.req_to_blocks.values():
-            for b in blocks:
-                if not b.is_null:
-                    holders[b.block_id] += 1
+        for mgr in self.sched.kv_cache_manager.coordinator.single_type_managers:
+            for blocks in mgr.req_to_blocks.values():
+                for b in blocks:
+                    if not b.is_null:
+                        holders[b.block_id] += 1
         for _, blocks in getattr(self.sched, "deferred_frees", ()):
             for b in blocks:
                 if not b.is_null:
