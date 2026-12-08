@@ -84,6 +84,9 @@ class Config:
     # D workers that read each request, as with a larger TP on D than on P.
     # Each sends its own "req_id:consumers" notification.
     consumers: int = 1
+    # Below the longest prompt, chunked prefill splits P prefills, and a small
+    # pool then preempts them.
+    batch_tokens: int = 4096
     weights: dict[str, int] = field(
         default_factory=lambda: {
             "add": 3,
@@ -140,7 +143,7 @@ class NixlProducer:
             p.start()
         vc = create_vllm_config(
             block_size=BLOCK_SIZE,
-            max_num_batched_tokens=4096,
+            max_num_batched_tokens=cfg.batch_tokens,
             kv_role="kv_producer",
             kv_connector_extra_config={"kv_lease_duration": cfg.lease_s},
         )
@@ -241,13 +244,26 @@ class NixlProducer:
         self.trace.append(f"D heartbeat {rid}")
 
     def _tick(self) -> None:
-        self.clock.now += self.rng.choice([1.0, 5.0, self.cfg.lease_s / 2])
+        """Let time pass while P keeps stepping, as its engine loop does.
+
+        D's read gate assumes P handles a heartbeat within the safety margin,
+        so P steps at least once per half margin.
+        """
+        target = self.clock.now + self.rng.choice([1.0, 5.0, self.cfg.lease_s / 2])
+        stride = self.worker._lease_safety_margin / 2
+        while self.clock.now < target:
+            self.clock.now = min(target, self.clock.now + stride)
+            self._engine_step()
         self.trace.append(f"tick now={self.clock.now}")
 
     # Engine step.
 
     def _engine_step(self) -> list[str]:
         out = self.sched.schedule()
+        self.stats["preempted"] += len(out.preempted_req_ids or ())
+        self.stats["chunk"] += sum(
+            self.sched.requests[r].is_prefill_chunk for r in out.num_scheduled_tokens
+        )
         self.conn.bind_connector_metadata(out.kv_connector_metadata)
         self.conn.start_load_kv(self.ctx)
         sending, _ = self.conn.get_finished(out.finished_req_ids)
@@ -258,6 +274,10 @@ class NixlProducer:
                 self._fail(f"{rid} reported sent {self.sent[rid]} times", "double_send")
         scheduled = [self.sched.requests[r] for r in out.num_scheduled_tokens]
         mro = create_model_runner_output(scheduled, finished_sending=sending or None)
+        # A prefill chunk that does not reach the end of the prompt samples nothing.
+        for i, req in enumerate(scheduled):
+            if req.is_prefill_chunk:
+                mro.sampled_token_ids[i] = []
         if self.cfg.async_scheduling:
             if self.prev is not None:
                 self._record(self.sched.update_from_output(*self.prev))

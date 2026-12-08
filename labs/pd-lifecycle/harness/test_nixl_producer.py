@@ -34,6 +34,7 @@ CONFIGS = {
     "async_small_pool": {"async_scheduling": True, "num_blocks": 16},
     "two_consumers": {"consumers": 2},
     "four_consumers_async": {"async_scheduling": True, "consumers": 4},
+    "chunked_async": {"async_scheduling": True, "batch_tokens": 32, "num_blocks": 16},
 }
 
 
