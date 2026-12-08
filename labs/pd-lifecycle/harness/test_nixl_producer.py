@@ -32,6 +32,8 @@ CONFIGS = {
     "async": {"async_scheduling": True},
     "sync_small_pool": {"num_blocks": 16},
     "async_small_pool": {"async_scheduling": True, "num_blocks": 16},
+    "two_consumers": {"consumers": 2},
+    "four_consumers_async": {"async_scheduling": True, "consumers": 4},
 }
 
 
@@ -73,6 +75,38 @@ def _drop_finished_sending(original):
         return results
 
     return get_transfer_results
+
+
+def _count_one_consumer(original):
+    """Free after the first consumer's notification, ignoring the expected count."""
+
+    def get_new_notifs(self):
+        wrapper = self.nixl_wrapper
+        fetch = wrapper.get_new_notifs
+
+        def one(n: bytes) -> bytes:
+            if n.startswith(b"HB:"):
+                return n
+            return n.rsplit(b":", 1)[0] + b":1"
+
+        def first_only():
+            return {agent: [one(n) for n in notifs] for agent, notifs in fetch().items()}
+
+        wrapper.get_new_notifs = first_only
+        try:
+            return original(self)
+        finally:
+            wrapper.get_new_notifs = fetch
+
+    return get_new_notifs
+
+
+def test_consumer_count_mutation_is_caught(monkeypatch):
+    from vllm.distributed.kv_transfer.kv_connector.v1.nixl import pull_worker
+
+    cls = pull_worker.NixlPullConnectorWorker
+    monkeypatch.setattr(cls, "_get_new_notifs", _count_one_consumer(cls._get_new_notifs))
+    assert "read_freed_block" in _kinds(CONFIGS["two_consumers"])
 
 
 @pytest.mark.parametrize(

@@ -81,6 +81,9 @@ class Config:
     steps: int = 80
     max_prompt_blocks: int = 4
     lease_s: float = 30.0
+    # D workers that read each request, as with a larger TP on D than on P.
+    # Each sends its own "req_id:consumers" notification.
+    consumers: int = 1
     weights: dict[str, int] = field(
         default_factory=lambda: {
             "add": 3,
@@ -156,6 +159,8 @@ class NixlProducer:
         self.next_id = 0
         # Finished P requests D may read: id -> (block ids, lease deadline).
         self.readable: dict[str, tuple[list[int], float]] = {}
+        # D workers that have not read a request yet.
+        self.readers_left: Counter[str] = Counter()
         self.sent: Counter[str] = Counter()
         self.prev = None
         self.trace: list[str] = []
@@ -200,8 +205,13 @@ class NixlProducer:
         self._read_one(self.rng.choice(sorted(self.readable)))
 
     def _read_one(self, rid: str) -> None:
+        """One D worker reads the request and notifies P."""
         # D declines a read this close to the deadline (_is_remote_read_expired).
-        blocks, deadline = self.readable.pop(rid)
+        blocks, deadline = self.readable[rid]
+        self.readers_left[rid] -= 1
+        if self.readers_left[rid] == 0:
+            del self.readable[rid]
+            del self.readers_left[rid]
         expired = self.clock.now + self.worker._lease_safety_margin >= deadline
         if not expired:
             held = self._held(rid)
@@ -213,7 +223,7 @@ class NixlProducer:
                         f"but {rid} holds {sorted(held)}",
                         "read_freed_block",
                     )
-        self.notifs.append(f"{rid}:1".encode())
+        self.notifs.append(f"{rid}:{self.cfg.consumers}".encode())
         self.stats["read_expired" if expired else "read"] += 1
         self.trace.append(f"D read {rid} expired={expired}")
 
@@ -272,6 +282,7 @@ class NixlProducer:
                 if deadline is None:
                     deadline = self.clock.now + self.cfg.lease_s
                 self.readable[o.request_id] = (blocks, deadline)
+                self.readers_left[o.request_id] = self.cfg.consumers
                 self.trace.append(f"  finished {o.request_id} blocks={blocks}")
 
     def _held(self, rid: str) -> set[int]:
@@ -325,11 +336,13 @@ class NixlProducer:
             if self.rng.random() < 0.5:
                 self._read_one(rid)
         self.readable.clear()
+        self.readers_left.clear()
         last, idle = None, 0
         while idle < idle_steps:
             self.clock.now += self.cfg.lease_s
             self._engine_step()
             self.readable.clear()
+            self.readers_left.clear()
             if self.cfg.async_scheduling and self.prev is not None:
                 self._record(self.sched.update_from_output(*self.prev))
                 self.prev = None
