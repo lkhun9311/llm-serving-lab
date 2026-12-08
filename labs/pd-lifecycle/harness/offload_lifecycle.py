@@ -455,8 +455,30 @@ class OffloadLifecycle:
             self.check()
         self.drain()
 
-    def drain(self, max_steps: int = 300) -> None:
+    def _progress(self) -> tuple:
+        """State that changes whenever the engine makes progress."""
+        reqs = tuple(
+            (rid, r.status, r.num_computed_tokens, len(r.output_token_ids))
+            for rid, r in sorted(self.sched.requests.items())
+        )
+        jobs = tuple(sorted(self.handler.waiting_jobs))
+        return reqs, jobs, sum(self.finished.values())
+
+    def _stuck(self) -> dict:
+        return {
+            rid: (r.status.name, r.num_computed_tokens, r.num_prompt_tokens)
+            for rid, r in self.sched.requests.items()
+        }
+
+    def drain(self, idle_steps: int = 50, max_steps: int = 20000) -> None:
+        """Run until no request or job is left.
+
+        A run is stuck when its state does not change for idle_steps steps.
+        A run that keeps changing but outlives max_steps is reported apart,
+        because long decodes under preemption can be slow without being stuck.
+        """
         self.cfg.complete_rate = 1.0
+        last, idle = None, 0
         for _ in range(max_steps):
             busy = (
                 self.sched.requests
@@ -470,12 +492,19 @@ class OffloadLifecycle:
             if not scheduled:
                 self._flush()
             self.check()
+            state = self._progress()
+            idle = idle + 1 if state == last else 0
+            last = state
+            if idle >= idle_steps:
+                self._fail(
+                    f"did not drain: no progress in {idle_steps} steps: {self._stuck()}",
+                    "did_not_drain",
+                )
         else:
-            stuck = {
-                rid: (r.status.name, r.num_computed_tokens, r.num_prompt_tokens)
-                for rid, r in self.sched.requests.items()
-            }
-            self._fail(f"did not drain: {stuck}", "did_not_drain")
+            self._fail(
+                f"still running after {max_steps} drain steps: {self._stuck()}",
+                "drain_budget",
+            )
         self._flush()
         self.check()
         for rid in self.all_ids:
