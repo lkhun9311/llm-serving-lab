@@ -116,6 +116,7 @@ class OffloadLifecycle:
         self.wc = self.runner.worker_connector
         self.handler = self.runner.offloading_spec.handler
         self._wrap_handler()
+        self._check_pool()
 
         bs = cfg.block_size
         self.gpu: dict[int, list[int]] = {}
@@ -133,6 +134,35 @@ class OffloadLifecycle:
         self.prev: tuple | None = None
         self.trace: list[str] = []
         self.stats: Counter[str] = Counter()
+
+    def _check_pool(self) -> None:
+        """Refuse a GPU pool that vLLM's startup check would refuse.
+
+        The longest request here has a 6-block shared prefix, a tail of up to
+        3 blocks, and max_tokens outputs.
+        vLLM sizes the pool so one request of max_model_len fits alone, with
+        the per-group need from max_allocated_blocks_per_request.
+        A smaller pool stalls requests that a real engine would never admit.
+        """
+        cfg = self.cfg
+        longest = 9 * cfg.block_size + cfg.max_tokens
+        # token_budget changes only the scheduler's per-step limit.
+        # The sliding-window cap, at startup and at admission, still follows
+        # max_num_batched_tokens, so the check keeps that value.
+        vc = self.sched.vllm_config
+        saved = vc.model_config.max_model_len
+        vc.model_config.max_model_len = longest
+        try:
+            groups = self.sched.kv_cache_config.kv_cache_groups
+            need = sum(g.max_allocated_blocks_per_request(vc) for g in groups)
+        finally:
+            vc.model_config.max_model_len = saved
+        # One block is the null block.
+        if need > cfg.num_gpu_blocks - 1:
+            raise ValueError(
+                f"{cfg.num_gpu_blocks} GPU blocks cannot hold one {longest}-token "
+                f"request ({need} blocks plus the null block)"
+            )
 
     def _groups(self):
         """KV groups: full attention, plus sliding window when configured."""
