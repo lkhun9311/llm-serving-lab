@@ -9,6 +9,6 @@ Defects found here are filed upstream with a minimal reproduction.
 
 | Lab | Question | Status |
 |---|---|---|
-| `labs/pd-lifecycle` | Do abort, retry, late completion and block reuse during KV transfer leave the engine in a consistent state? | planned |
-| `labs/router-cache` | Does the router's predicted prefix-cache hit match what the engine actually reuses? | planned |
+| `labs/pd-lifecycle` | Do abort, retry, late completion and block reuse during KV transfer leave the engine in a consistent state? | harness running, no new upstream defect yet |
+| `labs/router-cache` | Does the router's predicted prefix-cache hit match what the engine actually reuses? | code paths mapped |
 | `labs/adaptive-pd` | When does prefilling a follow-up turn on the decode worker beat ordinary P/D, and when does it lose? | planned |
