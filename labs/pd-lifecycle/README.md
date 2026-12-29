@@ -10,7 +10,7 @@ Tracking issue: #3.
 | Gap | vLLM's unit tests in this area cover the normal lifecycle and individual failure scenarios. About 35 open issues report cases found one at a time, several by contributors with their own harnesses. |
 | Purpose | Find out whether combinations of abort, load failure, late reports and block reuse leave the scheduler in a state that no open issue describes. |
 | Method | A fault-injecting connector on vLLM's scheduler test utilities, a generator of short step sequences over those events, invariants checked after every step, and one mutation per invariant to prove it can fail. CPU only, vLLM pinned to `d4d5313`. |
-| Results | At vLLM `d4d5313`, 200 seeds of 60 events per configuration, in three profiles (default, block pressure where every run preempts, and pressure with chunked prefill). Sync scheduler: no violation. Async scheduler (the GPU default): `fail` policy clean; `recompute` policy leaves requests that never drain in 65/200 (default), 51/200 (pressure) and 39/200 (pressure, chunked) seeds. Every one has a request stalled with an output placeholder after a sync load failure, the root cause of the open issue vllm#65131; with the open fix vllm#65159 applied, all drain. No new upstream defect yet. Three injected defects are each caught: block leak of aborted requests 30/30 seeds, skipped reference decrement 30/30, dropped abort of a running request 21/30 (`fail`) and 25/30 (`recompute`), under the pressure profile. |
+| Results | At vLLM `d4d5313`, 200 seeds of 60 events per configuration, in three profiles (default, block pressure where every run preempts, and pressure with chunked prefill). Sync scheduler: no violation. Async scheduler (the GPU default): `fail` policy clean; `recompute` policy leaves requests that never drain in 65/200 (default), 51/200 (pressure) and 39/200 (pressure, chunked) seeds. Every one has a request stalled with an output placeholder after a sync load failure, the root cause of the open issue vllm#65131; with the open fix vllm#65159 applied, all drain. No new upstream defect yet. Three injected defects are each caught: block leak of aborted requests 30/30 seeds, skipped reference decrement 30/30, dropped abort of a running request 21/30 (`fail`) and 25/30 (`recompute`), under the pressure profile. Producer side (NixlConnector on P, simulated D readers and a fake clock for leases): 200 seeds of 80 events in each of seven configurations, no violation; four injected defects are caught, freeing blocks before the lease ends 30/30, reporting a request as sent twice 15/30, never reporting it as sent 30/30, and freeing after the first of two D readers 29/30. |
 | Significance | A confirmed case becomes an upstream issue with a reproduction and a fix; a null result bounds which combinations are already safe at this commit. |
 
 Keywords: P/D disaggregation, KV transfer, fault injection, vLLM scheduler
@@ -106,11 +106,29 @@ Profiles: `default`; `pressure` (20 blocks, 32 output tokens, more arrivals), wh
 
 The simulated connector is vLLM's `create_mock_connector`, a bare `Mock`. Its unset methods return a truthy `Mock`, and a truthy `has_pending_block_frees()` makes the scheduler skip preemption. Every method the scheduler reads is pinned to the `KVConnectorBase_V1` consumer default; before that, a block-pressure run that could not preempt looked like a new deadlock.
 
-Limits of the current event model: no multiple KV cache groups, no `finished_sending` (producer side), and load reports never arrive out of order with schedule steps.
+Limits of the current event model: no multiple KV cache groups, and load reports never arrive out of order with schedule steps.
+The producer side is covered by the separate harness below.
+
+### Producer side
+
+`harness/nixl_producer.py` runs the prefill (P) engine for real: the scheduler, the NIXL connector's scheduler role, and its pull-mode worker role with vLLM's `FakeNixlWrapper`.
+Only the decode (D) readers and the model are simulated.
+A finished P request keeps its blocks until every D reader has sent its read notification, or until its lease expires.
+Each simulated D reader reads at a random later step, sends lease heartbeats, or never reads; a fake `perf_counter` lets leases expire without sleeping.
+
+Invariants: a D read before the lease expires finds the blocks still owned by that request; the worker reports each request as sent at most once; block reference counts match the requests holding them; after the clock passes every lease, no request or block is left.
+
+Configurations: sync and async scheduler, a 16-block pool that preempts, two D readers (sync) and four (async), and chunked prefill with a 32-token batch budget.
+`harness/test_nixl_producer.py` requires each configuration to run clean and each of four injected defects to be caught.
+
+```bash
+VLLM_ROOT=/path/to/vllm PYTHONPATH=/path/to/vllm python -m pytest -q labs/pd-lifecycle/harness/test_nixl_producer.py
+```
 
 ## Next
 
-1. Widen the event model to the remaining limits: producer-side `finished_sending`, then hybrid layouts with multiple KV cache groups.
+1. Hybrid layouts with multiple KV cache groups.
+2. Load reports that arrive out of order with schedule steps.
 
 ## Earlier plan
 
